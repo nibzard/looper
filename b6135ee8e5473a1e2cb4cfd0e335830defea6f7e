@@ -1,0 +1,1 @@
+Context: found while starting the looper-on-looper self-run on 2026-11-03; the daemon died at bootstrap (session run-3498549530357510). git 2.47 behavior: exclude pathspec naming an ignored file triggers the addIgnoredFile advice and exit 1. branch_recovery.go builds the same pathspecs but only for git diff, which has no such check.
