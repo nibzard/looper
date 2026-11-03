@@ -1,0 +1,1 @@
+Context: owner feedback after the 2026-11-03 self-run used codex workers; the owner wanted claude and had to discover and run looper config manually. The profile for this repository already pins agent=claude; this change fixes the default and the silent path for every other project.
