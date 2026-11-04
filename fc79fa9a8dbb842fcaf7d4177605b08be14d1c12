@@ -1,0 +1,1 @@
+Context: regression introduced by 468284a (default claude) and caught while preparing the self-run restart; codex parses the --output-last-message file while claude parses a structured_output envelope from stdout, so file-only stubs broke under the new default.
