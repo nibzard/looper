@@ -58,6 +58,12 @@ type Controls struct {
 	// NoAnimation suppresses decorative motion such as the bootstrap spinner.
 	// Status text, controls, and refresh behavior stay unchanged.
 	NoAnimation bool
+	// OwnSignals reports that the caller installed its own SIGINT and SIGTERM
+	// handling. The dashboard then disables Bubble Tea's signal capture, so
+	// those handlers own the signals, and exits through its Done poll when the
+	// controller it manages exits: a drain stays visible on the board instead
+	// of closing the view while the run continues unseen.
+	OwnSignals bool
 }
 
 var (
@@ -121,7 +127,11 @@ func RunDashboard(c Controls) (ExitAction, error) {
 		m.snap = c.Poll()
 		m.trackBootstrap(m.snap)
 	}
-	p := tea.NewProgram(m, tea.WithAltScreen())
+	opts := []tea.ProgramOption{tea.WithAltScreen()}
+	if c.OwnSignals {
+		opts = append(opts, tea.WithoutSignalHandler())
+	}
+	p := tea.NewProgram(m, opts...)
 	out, err := p.Run()
 	if err != nil {
 		return ExitAction{}, err
@@ -370,8 +380,10 @@ func (m model) keys(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 			}
 			m.workspace.returnMode = m.mode
 			m.diffFor, m.mode, m.err = sel, ModeDiff, ""
-			m.diffText = text
-			m.diffView.SetContent(lipgloss.NewStyle().Width(m.width).Render(text))
+			// Patch content is agent-controlled file text, so neutralize its
+			// control characters before the resize path can re-render it.
+			m.diffText = plainLines(text)
+			m.diffView.SetContent(lipgloss.NewStyle().Width(m.width).Render(m.diffText))
 			m.diffView.GotoTop()
 			return m, nil
 		}
@@ -578,6 +590,10 @@ func (m model) dialogKeys(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 			if runes := []rune(m.planPath); len(runes) > 0 {
 				m.planPath = string(runes[:len(runes)-1])
 			}
+			return m, nil
+		case msg.Type == tea.KeySpace:
+			// Bubble Tea reports the space key as KeySpace, not KeyRunes.
+			m.planPath += " "
 			return m, nil
 		case msg.Type == tea.KeyRunes:
 			m.planPath += string(msg.Runes)

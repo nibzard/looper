@@ -137,6 +137,39 @@ func TestPlannerLogFollowsRetry(t *testing.T) {
 	}
 }
 
+func TestDiffViewStripsTerminalControls(t *testing.T) {
+	// The diff text is raw git output over worker-written files, so a worker
+	// controls the bytes that reach the viewport.
+	hostile := "diff --git a/fixture b/fixture\n" +
+		"+\x1b[31mred text\x1b[0m\n" +
+		"+\x1b]0;owned title\x07plain\n" +
+		"+carriage\x0breturn\x07\n"
+	m := model{width: 60, height: 20, diffView: viewport.New(60, 10),
+		snap: &ViewSnapshot{Attempts: []AttemptView{{ID: "task-1", TaskID: "T1", Phase: "running"}}}}
+	m.ctrl.Diff = func(string) (string, error) { return hostile, nil }
+	next, _ := m.keys(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'d'}})
+	m = next.(model)
+	if m.mode != ModeDiff {
+		t.Fatal("diff did not open")
+	}
+	if hasControl(ansi.Strip(m.diffText)) {
+		t.Fatalf("terminal controls reached the diff viewport: %q", m.diffText)
+	}
+	if !strings.Contains(m.diffText, "red text") || !strings.Contains(m.diffText, "plain") {
+		t.Fatalf("readable patch content lost: %q", m.diffText)
+	}
+	if strings.Contains(m.diffText, "owned title") {
+		t.Fatalf("escape payload survived: %q", m.diffText)
+	}
+	// Resizing re-renders the stored text, so the sanitized copy must be the
+	// one the viewport keeps.
+	next, _ = m.Update(tea.WindowSizeMsg{Width: 40, Height: 12})
+	m = next.(model)
+	if hasControl(ansi.Strip(m.diffText)) {
+		t.Fatalf("resize reintroduced controls: %q", m.diffText)
+	}
+}
+
 func TestPhoneBoardScrollAndResize(t *testing.T) {
 	m := model{width: 40, height: 16, snap: &ViewSnapshot{State: "planning", ActivityDetail: "claude attempt 1/3", Counters: ViewCounters{Ready: 12}}}
 	for i := 0; i < 12; i++ {
@@ -388,6 +421,36 @@ func TestCapitalShortcutsPreservePlanPathCase(t *testing.T) {
 	}
 	if m.planPath != "MyPlan.md" {
 		t.Fatalf("plan path case changed: %q", m.planPath)
+	}
+}
+
+// A typed space arrives as KeySpace, not KeyRunes, and must reach the path.
+func TestAddPlanPathAcceptsSpaces(t *testing.T) {
+	submitted := ""
+	m := model{width: 80, height: 24, ctrl: Controls{AddPlan: func(path string) (string, error) {
+		submitted = path
+		return "import-1", nil
+	}}}
+	m.dialog = "add-plan"
+	const want = "docs/road map v2.md"
+	for _, key := range want {
+		msg := tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{key}}
+		if key == ' ' {
+			msg = tea.KeyMsg{Type: tea.KeySpace, Runes: []rune{' '}}
+		}
+		next, _ := m.keys(msg)
+		m = next.(model)
+	}
+	if m.planPath != want {
+		t.Fatalf("spaces swallowed from path: got %q, want %q", m.planPath, want)
+	}
+	next, _ := m.keys(tea.KeyMsg{Type: tea.KeyEnter})
+	m = next.(model)
+	if m.dialog != "" {
+		t.Fatalf("dialog still open: %q", m.dialog)
+	}
+	if submitted != want {
+		t.Fatalf("submitted path changed: got %q, want %q", submitted, want)
 	}
 }
 

@@ -67,8 +67,8 @@ func TestTUIAttachNoAnimationShowsStaticStatus(t *testing.T) {
 
 	var stderr strings.Builder
 	done := make(chan int, 1)
-	go func() { done <- runTUI(c, masterOut, &stderr) }()
-	deadline := time.Now().Add(20 * time.Second)
+	go func() { done <- runTUI([]string{"tui"}, c, masterOut, &stderr) }()
+	deadline := time.Now().Add(testBudget(20 * time.Second))
 	detached := false
 	for time.Now().Before(deadline) && !detached {
 		select {
