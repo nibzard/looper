@@ -2937,3 +2937,60 @@ case), `TestAmendKeyedRetryAfterSuccessReplays`, and
 Validation: `go vet` and `gofmt` clean; the full `make test` gate passed
 (exit 0) after these fixes, at host io pressure avg60 about 37, and again
 after the digest follow-up.
+
+## Quota window closures in field use, 2026-12-05
+
+Evidence from the Looper run on `deep-sprinter` in the week to 2026-12-03.
+No code change. Evidence tables and candidate changes:
+`docs/research/QUOTA-WINDOW-CLOSURES-2026-12-05.md`.
+
+- The five-hour window of the provider closed four times (journal events
+  28938, 35874, 43318, 49489). Each `retry_at` was seven hours late.
+  `quotaStampTime` (`internal/looper/agent.go`) reads a stamp without a
+  zone on the local clock (CET), and the provider prints UTC+8. The run was
+  idle for 13 h 11 min, and 5 h 34 min of that was avoidable. Each pause
+  ended through stop, requeue on the stopped run, and a new start, because
+  only `expireQuotaPauses` ends a pause. A `looper requeue` on the live run
+  does not end it. Operator log entry 57 in
+  `/notes/2026-11-27-looper-run-tracking.md` and papercut report
+  `pc_01M8P9XSBNZ2J5M0N0RXVDFB4S` record the first closure.
+- The identifier of each 429 message starts with the clock of the provider.
+  In 411 of 411 error records it is 8 hours ahead of the record time. A
+  pause can read the reset as a delay between two times of one message, so
+  it needs no zone setting. `TestQuotaResetTimeShapes` pins the local
+  reading today.
+- `[1302] Rate limit reached for requests` carries no reset time, but
+  `quotaFailure` classes it as a closed window (events 36137, 45170, 45246,
+  45964). Three task runs ended on it (66.3M cached tokens, 1.9
+  worker-hours), and each used one count of the pause budget.
+- A lower limit on worker concurrency has no evidence for the five-hour
+  quota. Windows W9 and W14 closed after 98.6M and 78.9M cached tokens, and
+  W11 stayed open at 516.2M. The unit of the quota is unknown.
+- A lower limit has evidence for `[1302]`. The share of minutes with a
+  `[1302]` retry rises from 0.1 percent below 10 requests in the minute to
+  40.7 percent at 30 or more. Two workers send 8.2 requests per minute
+  together. `LOOPER_JOBS=1` or a rate limit in the controller are the two
+  candidates (item E in the note). Interactive sessions were 54 percent of
+  the session-minutes in the busy minutes, and Looper tasks 39 percent. So
+  fewer interactive sessions during a run can help more than either one.
+
+Review of the note, 2026-12-05 (added to the note):
+
+- Item A needs a guard on the identifier. The provider does not document
+  its format. Use it only when its clock is within 14 hours of `now` and
+  the delay is from 0 to the window length.
+- The window-length cap catches a reset that is too late, but not one that
+  is too early. A controller east of UTC+8 reads the stamp as a time in the
+  past. `pauseOnQuota` then waits `LOOPER_RATE_LIMIT_DELAY`, and each probe
+  records a new window until the pause budget is spent. The cap must use
+  the length in the message. `maxQuotaPause` (24 hours) also serves weekly
+  windows.
+- Item B: an early requeue also uses one count of the pause budget.
+- Item C: plain `transient` can dispatch into the same `[1302]` burst.
+  Consider a short wait before the next dispatch, with no pause and no
+  budget count. State what happens to planning and review sessions.
+- Item D fits a script for the operator, not Looper. The quota page is
+  specific to the provider and needs its credentials.
+- Order: C, then A, then B. D runs outside Looper. E waits for evidence.
+- Open hypothesis: C2 to C4 fell at 15:23 to 16:18 UTC+8. The provider may
+  give usage more weight at peak hours. No source confirms it.
