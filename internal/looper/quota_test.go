@@ -25,7 +25,11 @@ func TestClassifyTimedQuotaFailures(t *testing.T) {
 		name, message, want string
 	}{
 		{"observed rejection with reset", observedQuotaReset, "quota"},
-		{"observed rejection alone", "API Error: Request rejected (429)", "quota"},
+		{"observed usage limit without reset", "API Error: Request rejected (429) · [1308][Usage limit reached for 5 hour.]", "quota"},
+		// A 429 without a usage limit is a request-rate limit, not a closed
+		// window: it takes the in-run backoff, not a pause.
+		{"observed rejection alone", "API Error: Request rejected (429)", "transient"},
+		{"observed request-rate limit", "API Error: Request rejected (429) · [1302][Rate limit reached for requests][20261202183400a1b2c3d4e5f6]", "transient"},
 		{"five-hour plan limit", "Your Claude Code plan has a five-hour usage limit, which you've hit. Your limit will reset at 3:14pm (in 2h 3m).", "quota"},
 		{"untimed account quota", "usage limit reached: this account quota is exhausted", "configuration"},
 		{"invalid credentials", "invalid API key provided", "configuration"},
@@ -48,7 +52,6 @@ func TestQuotaResetTimeShapes(t *testing.T) {
 		want          time.Time
 		ok            bool
 	}{
-		{"observed wall clock", observedQuotaReset, time.Date(2026, 11, 17, 20, 15, 59, 0, time.Local), true},
 		{"clock time", "Your limit will reset at 3:14pm (in 2h 3m)", time.Date(2026, 11, 18, 15, 14, 0, 0, time.Local), true},
 		{"zoned timestamp", "resets at 2026-11-18T22:30:00Z", time.Date(2026, 11, 18, 22, 30, 0, 0, time.UTC), true},
 		{"relative hours and minutes", "rate limited, retry in 1h 30m", now.Add(90 * time.Minute), true},
@@ -83,6 +86,122 @@ func TestQuotaResetTimeShapes(t *testing.T) {
 	}
 }
 
+// providerQuotaMessage builds the observed [1308] message: the reset stamp
+// and the request identifier on the provider's clock, which prints UTC+8.
+func providerQuotaMessage(sent, reset time.Time, id bool) string {
+	cst := time.FixedZone("UTC+8", 8*60*60)
+	msg := "API Error: Request rejected (429) · [1308][Usage limit reached for 5 hour. Your limit will reset at " + reset.In(cst).Format("2006-01-02 15:04:05") + "]"
+	if id {
+		msg += "[" + sent.In(cst).Format("20060102150405") + "41bcc888fb2848bd]"
+	}
+	return msg
+}
+
+// withLocalZone runs fn with time.Local set to one zone, the zone of the
+// controller. Tests that call it never run in parallel.
+func withLocalZone(t *testing.T, name string, fn func()) {
+	t.Helper()
+	loc, err := time.LoadLocation(name)
+	if err != nil {
+		t.Skipf("zone %s: %v", name, err)
+	}
+	saved := time.Local
+	time.Local = loc
+	defer func() { time.Local = saved }()
+	fn()
+}
+
+var quotaTestZones = []string{"Europe/Zagreb", "UTC", "Asia/Shanghai", "Asia/Tokyo", "America/Los_Angeles"}
+
+// TestQuotaResetReadsTheProviderClock replays the four closures of the
+// deep-sprinter run (docs/research/QUOTA-WINDOW-CLOSURES-2026-12-05.md).
+// The provider prints its reset stamp without a zone on UTC+8. The local
+// reading ended each pause seven hours late on a CET controller; the delay
+// between the identifier clock and the stamp gives the real reset in every
+// controller zone.
+func TestQuotaResetReadsTheProviderClock(t *testing.T) {
+	closures := []struct {
+		name          string
+		failed, reset time.Time
+	}{
+		{"C1", time.Date(2026, 11, 30, 12, 35, 53, 0, time.UTC), time.Date(2026, 11, 30, 13, 5, 55, 0, time.UTC)},
+		{"C2", time.Date(2026, 12, 1, 7, 23, 57, 0, time.UTC), time.Date(2026, 12, 1, 9, 6, 30, 0, time.UTC)},
+		{"C3", time.Date(2026, 12, 2, 7, 54, 51, 0, time.UTC), time.Date(2026, 12, 2, 10, 13, 27, 0, time.UTC)},
+		{"C4", time.Date(2026, 12, 3, 8, 18, 1, 0, time.UTC), time.Date(2026, 12, 3, 11, 23, 40, 0, time.UTC)},
+	}
+	for _, zone := range quotaTestZones {
+		withLocalZone(t, zone, func() {
+			for _, c := range closures {
+				// The identifier clock ran 2 seconds before the journal.
+				msg := providerQuotaMessage(c.failed.Add(-2*time.Second), c.reset, true)
+				got, ok := quotaResetTime(msg, c.failed)
+				if !ok {
+					t.Fatalf("%s in %s: no reset read", c.name, zone)
+				}
+				if d := got.Sub(c.reset); d < 0 || d > 3*time.Second {
+					t.Fatalf("%s in %s: retry %s; want the real reset %s", c.name, zone, got.UTC(), c.reset)
+				}
+			}
+		})
+	}
+	// The observed message with its own identifier: 20:15:59 minus 18:50:17.
+	now := time.Date(2026, 11, 17, 10, 50, 19, 0, time.UTC)
+	if got, _ := quotaResetTime(observedQuotaReset, now); !got.Equal(now.Add(85*time.Minute + 42*time.Second)) {
+		t.Fatalf("observed message: retry %s", got.UTC())
+	}
+}
+
+// Without an identifier, the local reading stands inside the window the
+// message names. A reading beyond the window, or one already past beyond the
+// tolerance, is a wrong reading and waits the full window.
+func TestQuotaResetWithoutIdentifierStaysInsideTheWindow(t *testing.T) {
+	now := time.Date(2026, 12, 1, 7, 23, 57, 0, time.UTC)
+	window := 5 * time.Hour
+	for _, tc := range []struct {
+		zone  string
+		reset time.Duration
+		want  time.Duration
+	}{
+		// The provider's own zone reads the stamp exactly.
+		{"Asia/Shanghai", 102 * time.Minute, 102 * time.Minute},
+		// CET reads it 7 hours late: beyond the window, so the cap applies.
+		{"Europe/Zagreb", 102 * time.Minute, window},
+		// Tokyo reads 30 minutes ahead as 30 minutes past. Before this
+		// bound, the pause waited the 60-second retry delay and each probe
+		// spent one count of the pause budget.
+		{"Asia/Tokyo", 30 * time.Minute, window},
+		// Tokyo reads 55 minutes ahead as 5 minutes past. Inside the past
+		// tolerance, the past value stands (T145).
+		{"Asia/Tokyo", 55 * time.Minute, -5 * time.Minute},
+	} {
+		withLocalZone(t, tc.zone, func() {
+			got, ok := quotaResetTime(providerQuotaMessage(now, now.Add(tc.reset), false), now)
+			if !ok || !got.Equal(now.Add(tc.want)) {
+				t.Fatalf("%s, reset in %s: retry %s; want %s", tc.zone, tc.reset, got.UTC(), now.Add(tc.want))
+			}
+		})
+	}
+}
+
+// The provider does not document its identifier, so the reading checks it:
+// a clock outside the span of real zones, or a delay beyond the window, is
+// not a provider clock, and the local reading with its bound applies.
+func TestQuotaResetIgnoresAnImplausibleIdentifier(t *testing.T) {
+	now := time.Date(2026, 12, 1, 7, 23, 57, 0, time.UTC)
+	reset := now.Add(102 * time.Minute)
+	withLocalZone(t, "Asia/Shanghai", func() {
+		for name, sent := range map[string]time.Time{
+			"clock outside the zones": now.Add(-20 * time.Hour),
+			"delay beyond the window": now.Add(-4 * time.Hour),
+		} {
+			got, _ := quotaResetTime(providerQuotaMessage(sent, reset, true), now)
+			if !got.Equal(reset) {
+				t.Fatalf("%s: retry %s; want the local reading %s", name, got.UTC(), reset)
+			}
+		}
+	})
+}
+
 // TestQuotaRetryClockNamesTheDateWhenNotToday pins the human rendering of a
 // pause's retry time (T145): the clock alone while the retry lands today,
 // and the date beside it the moment it does not.
@@ -112,8 +231,10 @@ func TestQuotaRetryClockNamesTheDateWhenNotToday(t *testing.T) {
 func TestAgentQuotaFailureCarriesResetTime(t *testing.T) {
 	dir := t.TempDir()
 	bin := filepath.Join(dir, "agent.sh")
+	before := time.Now()
+	msg := providerQuotaMessage(before, before.Add(2*time.Hour), true)
 	script := "#!/bin/bash\n" +
-		"printf '%s\\n' '{\"type\":\"error\",\"message\":\"" + observedQuotaReset + "\"}'\n" +
+		"printf '%s\\n' '{\"type\":\"error\",\"message\":\"" + msg + "\"}'\n" +
 		"exit 1\n"
 	if err := os.WriteFile(bin, []byte(script), 0755); err != nil {
 		t.Fatal(err)
@@ -127,9 +248,10 @@ func TestAgentQuotaFailureCarriesResetTime(t *testing.T) {
 	if agent.Kind != failureQuota {
 		t.Fatalf("classification: %s", agent.Kind)
 	}
-	want := time.Date(2026, 11, 17, 20, 15, 59, 0, time.Local)
-	if !agent.Retry.Equal(want) {
-		t.Fatalf("reset time: %s; want %s", agent.Retry, want)
+	// The stamp is on the provider's clock: the retry lands two hours out
+	// in any controller zone.
+	if d := agent.Retry.Sub(before.Add(2 * time.Hour)); d < -time.Second || d > 5*time.Second {
+		t.Fatalf("reset time: %s; want %s", agent.Retry, before.Add(2*time.Hour))
 	}
 	// A quota window is never retried in-process: only the first attempt's
 	// event log may exist.
@@ -199,9 +321,9 @@ func TestAgentQuotaDiagnosticCarriesResetTextAndAction(t *testing.T) {
 	if !strings.Contains(s.Cause, "Your limit will reset at 2026-11-17 20:15:59") {
 		t.Fatalf("reset text not retained as reported: %q", s.Cause)
 	}
-	// The recovery action names the resume time and the requeue path, and
-	// keeps the reported wall-clock digits.
-	if !strings.Contains(s.Action, "2026-11-17 20:15:59") || !strings.Contains(s.Action, "requeue") {
+	// The recovery action names the resume time on the controller's clock
+	// and the requeue path.
+	if !strings.Contains(s.Action, agent.Retry.Local().Format("2006-01-02 15:04:05")) || !strings.Contains(s.Action, "requeue") {
 		t.Fatalf("recovery action missing reset or requeue: %q", s.Action)
 	}
 	if len(s.Action) > maxFailureAction {
@@ -228,7 +350,7 @@ func TestAgentQuotaDiagnosticWithoutReset(t *testing.T) {
 	dir := t.TempDir()
 	bin := filepath.Join(dir, "agent.sh")
 	script := "#!/bin/bash\n" +
-		"printf '%s\\n' '{\"type\":\"error\",\"message\":\"API Error: Request rejected (429)\"}'\n" +
+		"printf '%s\\n' '{\"type\":\"error\",\"message\":\"API Error: Request rejected (429) · [1308][Usage limit reached for 5 hour.]\"}'\n" +
 		"exit 1\n"
 	if err := os.WriteFile(bin, []byte(script), 0755); err != nil {
 		t.Fatal(err)
@@ -244,6 +366,33 @@ func TestAgentQuotaDiagnosticWithoutReset(t *testing.T) {
 	}
 	if s := agent.Summary; s.Outcome != outcomeQuota || !strings.Contains(s.Action, "no reset reported") || !strings.Contains(s.Action, "requeue") {
 		t.Fatalf("summary without reset: %+v", s)
+	}
+}
+
+// The provider's request-rate limit ("[1302] Rate limit reached for
+// requests") is not a closed window. Before, it paused the profile, held the
+// task, and spent one count of the pause budget for each rejection. It now
+// takes the in-run transient backoff, and no pause is recorded.
+func TestAgentRequestRateLimitIsTransient(t *testing.T) {
+	dir := t.TempDir()
+	bin := filepath.Join(dir, "agent.sh")
+	script := "#!/bin/bash\n" +
+		"printf '%s\\n' '{\"type\":\"error\",\"message\":\"API Error: Request rejected (429) · [1302][Rate limit reached for requests][2026120218340041bcc888fb2848bd]\"}'\n" +
+		"exit 1\n"
+	if err := os.WriteFile(bin, []byte(script), 0755); err != nil {
+		t.Fatal(err)
+	}
+	a := Agent{Config: Config{ClaudeBin: bin, RetryLimit: 2, RetryDelay: time.Millisecond}}
+	_, err := a.Run(context.Background(), "claude", dir, dir, "prompt", true)
+	var agent *AgentError
+	if !errors.As(err, &agent) || agent.Kind != "transient" {
+		t.Fatalf("classification: %v", err)
+	}
+	if _, statErr := os.Stat(filepath.Join(dir, "events-01.jsonl")); statErr != nil {
+		t.Fatal("a request-rate limit must take the in-run retry")
+	}
+	if (&Engine{}).pauseOnQuota(err, "claude") {
+		t.Fatal("a request-rate limit must not pause the profile")
 	}
 }
 
@@ -491,8 +640,9 @@ const pastClockReset = ` for 5 hour. Your limit will reset at $(date -d "-2 minu
 
 // tomorrowReset reports a provider reset beyond a day out, so the pause's
 // retry lands on another calendar day and every human line must name the
-// date (T145).
-const tomorrowReset = ` for 5 hour. Your limit will reset at $(date -d "+25 hours" "+%Y-%m-%d %H:%M:%S")`
+// date (T145). It names a weekly window: a five-hour window caps a reset a
+// day out as a wrong reading.
+const tomorrowReset = ` for 7 day. Your limit will reset at $(date -d "+25 hours" "+%Y-%m-%d %H:%M:%S")`
 
 // quotaDateInMessage matches a date beside a clock, the shape a human quota
 // line carries whenever its retry time is not today.
@@ -565,6 +715,138 @@ func TestWorkerQuotaPauseResumesAutomatically(t *testing.T) {
 	}
 	if attempts != 1 {
 		t.Fatalf("the paused task restarted from a new attempt: %d attempts", attempts)
+	}
+}
+
+// providerReset reports the observed provider shape: a zone-free reset stamp
+// two seconds out and the request identifier, both on the provider's UTC+8
+// clock.
+const providerReset = ` for 5 hour. Your limit will reset at $(TZ=Asia/Shanghai date -d "+2 seconds" "+%Y-%m-%d %H:%M:%S")][$(TZ=Asia/Shanghai date "+%Y%m%d%H%M%S")41bcc888fb2848bd`
+
+// TestWorkerQuotaPauseReadsTheProviderClock runs the route with the
+// controller in a zone other than the provider's. The local reading ended
+// this pause 16 hours late (capped at 24); the provider clock ends it at the
+// real reset, two seconds out.
+func TestWorkerQuotaPauseReadsTheProviderClock(t *testing.T) {
+	withLocalZone(t, "America/Los_Angeles", func() {
+		bin := quotaStub(t, "quota-provider-clock", "worker", false, providerReset)
+		e, c, _, stop := quotaRun(t, bin, true, nil)
+		defer stop()
+		if !quotaWait(t, 30*time.Second, func() bool { return quotaTaskStatus(t, c, "T1") == "done" }, "T1 done") {
+			stop()
+			t.Fatalf("T1 did not complete at the real reset; status %q", quotaTaskStatus(t, c, "T1"))
+		}
+		events := quotaSnapshot(t, e)
+		stop()
+		pauses := eventsOfKind(events, "quota")
+		if len(pauses) != 1 {
+			t.Fatalf("quota pause events: %d", len(pauses))
+		}
+		retryAt, err := time.Parse(time.RFC3339, quotaPausePayload(t, pauses[0]).RetryAt)
+		if err != nil {
+			t.Fatal(err)
+		}
+		pauseAt, err := time.Parse(time.RFC3339, pauses[0].Time)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if wait := retryAt.Sub(pauseAt); wait < -2*time.Second || wait > 10*time.Second {
+			t.Fatalf("retry_at sits %s after the pause; want the real reset, seconds out", wait)
+		}
+	})
+}
+
+// quotaRequeueEngine holds tasks under a closed window of the claude profile
+// that ends seven hours out, the wrong reading of field use. A second paused
+// profile holds nothing of these tasks.
+func quotaRequeueEngine(t *testing.T, tasks ...string) *Engine {
+	t.Helper()
+	e := requeueEngine(t)
+	e.State.Backlog.Tasks = nil
+	e.State.Attempts = nil
+	for _, id := range tasks {
+		e.State.Backlog.Tasks = append(e.State.Backlog.Tasks, Task{ID: id, Title: "Held " + id, Status: "blocked", Priority: 1,
+			Blockers: []string{"Usage limit reached"}, UnblockWhen: "Looper retries this task automatically.",
+			BlockReason: failureBlockReason(blockCodeQuotaWindow, blockRetryYes, "a-"+id)})
+		e.State.Attempts = append(e.State.Attempts, &Attempt{ID: "a-" + id, Agent: "claude", Task: Task{ID: id, Title: "Held " + id, Priority: 1}, Phase: "blocked", Worktree: "retained"})
+	}
+	if err := writeJSON(e.Config.Todo, e.State.Backlog); err != nil {
+		t.Fatal(err)
+	}
+	data, _ := os.ReadFile(e.Config.Todo)
+	e.State.ExportHash = digest(data)
+	later := time.Now().Add(7 * time.Hour)
+	e.quotaPauses = map[string]*providerPause{
+		"claude": {profile: "claude", retryAt: later, consecutive: 1},
+		"codex":  {profile: "codex", retryAt: later, consecutive: 1},
+	}
+	return e
+}
+
+func quotaOperatorResumes(t *testing.T, e *Engine) int {
+	t.Helper()
+	events, err := e.Store.RecentEvents(-1, 50)
+	if err != nil {
+		t.Fatal(err)
+	}
+	n := 0
+	for _, ev := range eventsOfKind(events, "quota-resume") {
+		if strings.Contains(string(ev.Data), `"operator_requeue":true`) {
+			n++
+		}
+	}
+	return n
+}
+
+// A requeue of the last task a pause holds ends that pause on the live run.
+// Before, only the clock ended a pause, and an operator had to stop and
+// restart the controller to end a wrong one.
+func TestRequeueEndsTheQuotaPauseOfItsLastHeldTask(t *testing.T) {
+	for _, fresh := range []bool{false, true} {
+		e := quotaRequeueEngine(t, "T1")
+		req := &SettingsRequest{Version: SettingsRequestVersion, ID: identifier("requeue"), Type: RequestTypeRequeue,
+			Session: e.controller.Session, TaskID: "T1", TaskRevision: hashJSON(e.State.Backlog.Tasks[0])}
+		apply := e.applyRequeueRequest
+		if fresh {
+			req.Type = RequestTypeRequeueFresh
+			req.AttemptsRevision = attemptSetRevision(e.State, "T1")
+			req.CreatedAt = time.Now().UTC().Format(time.RFC3339Nano)
+			apply = e.applyRequeueFreshRequest
+		}
+		if ack := apply(req); ack.Status != AckApplied {
+			t.Fatalf("fresh %v: requeue: %+v", fresh, ack)
+		}
+		if e.quotaPaused("claude") {
+			t.Fatalf("fresh %v: the requeue of the last held task must end the pause", fresh)
+		}
+		if !e.quotaPaused("codex") {
+			t.Fatalf("fresh %v: a pause that holds none of the task must stay", fresh)
+		}
+		if n := quotaOperatorResumes(t, e); n != 1 {
+			t.Fatalf("fresh %v: operator quota-resume events: %d", fresh, n)
+		}
+	}
+}
+
+// While other quota-held work remains, the pause stays: the clock or a
+// requeue of the last held task ends it.
+func TestRequeueKeepsTheQuotaPauseWhileOtherWorkIsHeld(t *testing.T) {
+	e := quotaRequeueEngine(t, "T1", "T2")
+	req := &SettingsRequest{Version: SettingsRequestVersion, ID: identifier("requeue"), Type: RequestTypeRequeue,
+		Session: e.controller.Session, TaskID: "T1", TaskRevision: hashJSON(e.State.Backlog.Tasks[0])}
+	if ack := e.applyRequeueRequest(req); ack.Status != AckApplied {
+		t.Fatalf("requeue: %+v", ack)
+	}
+	if !e.quotaPaused("claude") || quotaOperatorResumes(t, e) != 0 {
+		t.Fatal("the pause must stay while T2 is still held")
+	}
+	req = &SettingsRequest{Version: SettingsRequestVersion, ID: identifier("requeue"), Type: RequestTypeRequeue,
+		Session: e.controller.Session, TaskID: "T2", TaskRevision: hashJSON(e.State.Backlog.Tasks[1])}
+	if ack := e.applyRequeueRequest(req); ack.Status != AckApplied {
+		t.Fatalf("requeue: %+v", ack)
+	}
+	if e.quotaPaused("claude") || quotaOperatorResumes(t, e) != 1 {
+		t.Fatal("the requeue of the last held task must end the pause")
 	}
 }
 

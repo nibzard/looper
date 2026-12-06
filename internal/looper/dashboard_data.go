@@ -340,6 +340,7 @@ func (e *Engine) applyRequeueRequest(req *SettingsRequest) (ack SettingsAck) {
 	}
 	rec := e.beginRequestReceipt(req)
 	rec.AffectedTasks = []string{req.TaskID}
+	paused := e.quotaProfilesHolding(req.TaskID)
 	t.Status = "todo"
 	t.Blockers = nil
 	t.BlockReason = nil
@@ -372,6 +373,7 @@ func (e *Engine) applyRequeueRequest(req *SettingsRequest) (ack SettingsAck) {
 	requeue.TaskID = req.TaskID
 	requeue.RequestID = req.ID
 	e.eventData("requeue", req.TaskID+" requeued after user confirmation", requeue.merge(nil))
+	e.endQuotaPausesOnRequeue(paused, req.TaskID)
 	return
 }
 
@@ -484,6 +486,7 @@ func (e *Engine) applyRequeueFreshRequest(req *SettingsRequest) (ack SettingsAck
 	}
 	rec := e.beginRequestReceipt(req)
 	rec.AffectedTasks = []string{req.TaskID}
+	paused := e.quotaProfilesHolding(req.TaskID)
 	now := time.Now().UTC().Format(time.RFC3339Nano)
 	retired := 0
 	for _, a := range e.State.Attempts {
@@ -519,6 +522,7 @@ func (e *Engine) applyRequeueFreshRequest(req *SettingsRequest) (ack SettingsAck
 	ev.TaskID = req.TaskID
 	ev.RequestID = req.ID
 	e.eventData("requeue-fresh", fmt.Sprintf("%s requeued fresh: %d attempt(s) retired", req.TaskID, retired), ev.merge(nil))
+	e.endQuotaPausesOnRequeue(paused, req.TaskID)
 	return
 }
 

@@ -170,6 +170,47 @@ func (e *Engine) expireQuotaPauses(held bool) error {
 	return nil
 }
 
+// quotaProfilesHolding names the paused profiles whose closed window holds
+// one task. A requeue reads it before it changes the task.
+func (e *Engine) quotaProfilesHolding(taskID string) []string {
+	var profiles []string
+	for profile, p := range e.quotaPauses {
+		if p.retryAt.IsZero() {
+			continue
+		}
+		for _, a := range e.quotaHeldAttempts(profile) {
+			if a.Task.ID == taskID {
+				profiles = append(profiles, profile)
+				break
+			}
+		}
+	}
+	sort.Strings(profiles)
+	return profiles
+}
+
+// endQuotaPausesOnRequeue ends the pause of each profile whose last
+// quota-held task an operator requeued. Before this, only the clock ended a
+// pause: a requeue moved the task to todo, and the dispatch gate still held
+// it until retry_at, so an operator who knew the window had reopened had to
+// stop and restart the controller. The requeue is the operator's statement
+// that the window is open. If it is not, the next rejection records a new
+// pause from the provider's own reset. Requests apply at the loop boundary
+// after expireQuotaPauses and before any gate reads a pause, so the resume
+// journals before dispatch, planning, or review open (T136).
+func (e *Engine) endQuotaPausesOnRequeue(profiles []string, taskID string) {
+	for _, profile := range profiles {
+		p := e.quotaPauses[profile]
+		if p == nil || p.retryAt.IsZero() || len(e.quotaHeldAttempts(profile)) > 0 {
+			continue
+		}
+		p.retryAt = time.Time{}
+		e.eventData("quota-resume", fmt.Sprintf(
+			"Provider %s quota pause ended by the operator's requeue of %s; paused dispatch, planning, and review resume.", profile, taskID),
+			e.identity().merge(map[string]any{"profile": profile, "operator_requeue": true, "task_id": taskID}))
+	}
+}
+
 // quotaPaused reports whether one agent profile's quota window is still
 // closed. The predicate is pure: expiry and the resume transition happen in
 // expireQuotaPauses at the loop boundary. A pause whose deadline just passed

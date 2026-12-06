@@ -391,18 +391,22 @@ func extractObject(b []byte) (json.RawMessage, error) {
 // Configuration covers account and entitlement failures (expired credit,
 // unsupported model for the account tier) that repeat identically until an
 // operator intervenes.
-var transientFailure = regexp.MustCompile(`(?i)\b(?:http|status|error|code)\b[^0-9\n]{0,16}\b(?:429|500|502|503|504|529)\b|rate.?limit|too many requests|bad gateway|service unavailable|gateway timeout|overloaded|connection (?:reset|refused|dropped)|network (?:error|unreachable|timeout)|temporarily unavailable|econnreset|econnrefused|etimedout|socket hang up`)
+var transientFailure = regexp.MustCompile(`(?i)\b(?:http|status|error|code)\b[^0-9\n]{0,16}\b(?:429|500|502|503|504|529)\b|request rejected\s*\(\s*429\s*\)|rate.?limit|too many requests|bad gateway|service unavailable|gateway timeout|overloaded|connection (?:reset|refused|dropped)|network (?:error|unreachable|timeout)|temporarily unavailable|econnreset|econnrefused|etimedout|socket hang up`)
 var configurationFailure = regexp.MustCompile(`(?i)\b(?:http|status|error|code)\b[^0-9\n]{0,16}\b(?:401|403)\b|unauthorized|authentication|permission denied|invalid api key|credit balance|billing|quota|usage limit|not supported when using|model .{0,60} not supported`)
 
 // Timed quota exhaustion (T125). A closed usage window reports itself as a
 // plan limit that will reset: the subscription five-hour wording, or the
-// observed "Request rejected (429)" rejection that carries a usage limit and
-// a reset time. These recur identically until the window reopens, so they
-// are neither configuration an operator can fix nor ordinary execution
-// failure. Quota text without a timed shape ("this account quota is
-// exhausted", billing, credit) keeps the configuration class above: no reset
-// exists, so an operator must act.
-var quotaFailure = regexp.MustCompile(`(?i)request rejected\s*\(\s*429\s*\)|usage limit.{0,160}reset|limit will reset|five[\s-]?hour usage limit`)
+// observed "Request rejected (429)" rejection that carries a usage limit
+// ("[1308] Usage limit reached for 5 hour. Your limit will reset at ...").
+// These recur identically until the window reopens, so they are neither
+// configuration an operator can fix nor ordinary execution failure. Quota
+// text without a timed shape ("this account quota is exhausted", billing,
+// credit) keeps the configuration class above: no reset exists, so an
+// operator must act. A 429 rejection without a usage limit is a request-rate
+// limit ("[1302] Rate limit reached for requests"), not a closed window: it
+// stays transient, so the in-run backoff retries it and no pause or pause
+// budget is spent on it.
+var quotaFailure = regexp.MustCompile(`(?i)request rejected\s*\(\s*429\s*\)[^\n]{0,80}?usage limit|usage limit.{0,160}reset|limit will reset|five[\s-]?hour usage limit`)
 
 func classifyFailure(s string) string {
 	if quotaFailure.MatchString(s) {
@@ -423,8 +427,9 @@ func classifyFailure(s string) string {
 // when the window reopens; past the operator's pause budget the action names
 // the manual resume (rerun after the reset) and the requeue path. The
 // provider's own reset wording stays in the cause; this line only renders the
-// parsed reset for quick reading, and a zone-free timestamp keeps the
-// wall-clock digits the provider printed.
+// parsed reset on the controller's clock for quick reading. A zone-free
+// provider stamp can differ from these digits: the parse resolves it on the
+// provider's clock first (quotaZoneFreeReset).
 func quotaRecoveryAction(retry time.Time) string {
 	if retry.IsZero() {
 		return "Provider quota window with no reset reported; work is retained and no in-run retry is scheduled. Looper waits the configured pause; rerun Looper after the window reopens or requeue the held task (looper requeue)."
@@ -438,9 +443,10 @@ func quotaRecoveryAction(retry time.Time) string {
 // time the provider tied to its reset wording wins, so an unrelated
 // datetime the message carries beside it — an incident start, a request
 // timestamp, a maintenance window — never overrides the reported reset.
-// The agent process shares the controller's clock, so zone-free
-// wall-clock and clock-time values resolve on the local clock;
-// zone-stamped values keep their zone. A clock time already past beyond the
+// Zone-stamped values keep their zone. A zone-free stamp is printed on the
+// provider's clock, whose zone the message does not name, so
+// quotaZoneFreeReset resolves it. Bare clock times resolve on the local
+// clock. A clock time already past beyond the
 // tolerance names the next day; inside it the past value stands, and the
 // pause falls back to the rate-limit wait (T145). The reported text stays
 // untouched in the pause and the hold evidence: provider clocks have been
@@ -476,7 +482,7 @@ var quotaResetUnit = regexp.MustCompile(`(\d+(?:\.\d+)?)\s*(hours?|hrs?|h|minute
 func quotaResetTime(s string, now time.Time) (time.Time, bool) {
 	for _, m := range quotaResetCue.FindAllStringSubmatch(s, -1) {
 		if t, ok := quotaStampTime(m[1]); ok {
-			return t, true
+			return quotaZoneFreeReset(t, m[1], s, now), true
 		}
 		if t, ok := quotaClockTime(m[2], now); ok {
 			return t, true
@@ -506,21 +512,126 @@ func quotaResetTime(s string, now time.Time) (time.Time, bool) {
 	// datetime, the reading the stamp branch always had (T125).
 	for _, m := range quotaResetStamp.FindAllStringSubmatch(s, -1) {
 		if t, ok := quotaStampTime(m[1]); ok {
-			return t, true
+			return quotaZoneFreeReset(t, m[1], s, now), true
 		}
 	}
 	return time.Time{}, false
 }
 
+// quotaRequestID reads the request identifier a provider appends to its 429
+// message. The observed identifier starts with the provider's clock in 14
+// digits: "[2026113020355241bcc888fb2848bd]" is 2026-11-30 20:35:52.
+var quotaRequestID = regexp.MustCompile(`\[(\d{14})[0-9A-Za-z]{0,64}\]`)
+
+// quotaWindowLength reads the window length a message names: "Usage limit
+// reached for 5 hour" names five hours.
+var quotaWindowLength = regexp.MustCompile(`(?i)\blimit\b[^\n]{0,40}?\bfor\s+(\d{1,3})\s*(hours?|days?|weeks?)\b`)
+
+// quotaZoneSpan bounds the difference between the provider's clock and the
+// controller's: real zones run from UTC-12 to UTC+14, and the tolerance
+// covers clock skew and delivery delay.
+const quotaZoneSpan = 14*time.Hour + quotaResetPastTolerance
+
+// quotaZoneFreeReset resolves a reset stamp that names no zone. A
+// zone-stamped value returns unchanged. The provider prints the stamp on its
+// own clock, and the observed provider prints UTC+8 while controllers run in
+// other zones: the local reading ended each pause seven hours late in field
+// use. Two readings avoid the zone:
+//
+//   - With a request identifier, the reset is a delay between two times the
+//     provider printed on one clock: the stamp minus the identifier clock.
+//     The identifier is used only when its clock lies inside the span of
+//     real zones and the delay lies inside the window, because the provider
+//     does not document its format.
+//   - Without one, the local reading stands, bounded by the window length
+//     the message names: a reset beyond the window, or one already past
+//     beyond the tolerance, is a wrong reading and waits the full window.
+//
+// A message that names no window keeps the local reading.
+func quotaZoneFreeReset(local time.Time, value, s string, now time.Time) time.Time {
+	if !quotaStampZoneFree(value) {
+		return local
+	}
+	window := quotaWindow(s)
+	if delay, ok := quotaProviderDelay(value, s, now, window); ok {
+		return now.Add(delay)
+	}
+	if window <= 0 {
+		return local
+	}
+	if local.After(now.Add(window)) || local.Before(now.Add(-quotaResetPastTolerance)) {
+		return now.Add(window)
+	}
+	return local
+}
+
+func quotaStampZoneFree(value string) bool {
+	return !strings.HasSuffix(value, "Z") && !strings.ContainsAny(value[min(len(value), 10):], "+-")
+}
+
+// quotaProviderDelay reads the delay between the identifier clock and the
+// reset stamp, both on the provider's clock.
+func quotaProviderDelay(value, s string, now time.Time, window time.Duration) (time.Duration, bool) {
+	m := quotaRequestID.FindStringSubmatch(s)
+	if m == nil {
+		return 0, false
+	}
+	sent, err := time.Parse("20060102150405", m[1])
+	if err != nil {
+		return 0, false
+	}
+	reset, ok := quotaStampOn(value, time.UTC)
+	if !ok {
+		return 0, false
+	}
+	// Both values parse as UTC digits, so the identifier minus now is the
+	// provider's zone offset plus delivery delay.
+	if offset := sent.Sub(now); offset < -quotaZoneSpan || offset > quotaZoneSpan {
+		return 0, false
+	}
+	bound := window
+	if bound <= 0 {
+		bound = maxQuotaPause
+	}
+	delay := reset.Sub(sent)
+	if delay < -quotaResetPastTolerance || delay > bound {
+		return 0, false
+	}
+	return delay, true
+}
+
+func quotaWindow(s string) time.Duration {
+	m := quotaWindowLength.FindStringSubmatch(s)
+	if m == nil {
+		return 0
+	}
+	n, err := strconv.Atoi(m[1])
+	if err != nil || n <= 0 {
+		return 0
+	}
+	switch strings.ToLower(m[2])[0] {
+	case 'h':
+		return time.Duration(n) * time.Hour
+	case 'd':
+		return time.Duration(n) * 24 * time.Hour
+	default:
+		return time.Duration(n) * 7 * 24 * time.Hour
+	}
+}
+
 // quotaStampTime parses one full datetime stamp: a zone-stamped value keeps
-// its zone; a zone-free value resolves on the local clock, because the agent
-// process shares the controller's clock (T125).
+// its zone; a zone-free value reads on the local clock, and
+// quotaZoneFreeReset then corrects it (T125).
 func quotaStampTime(value string) (time.Time, bool) {
+	return quotaStampOn(value, time.Local)
+}
+
+func quotaStampOn(value string, loc *time.Location) (time.Time, bool) {
 	if t, err := time.Parse(time.RFC3339, value); err == nil {
 		return t, true
 	}
 	for _, layout := range []string{"2006-01-02T15:04:05", "2006-01-02 15:04:05", "2006-01-02T15:04", "2006-01-02 15:04"} {
-		if t, err := time.ParseInLocation(layout, value, time.Local); err == nil {
+		if t, err := time.ParseInLocation(layout, value, loc); err == nil {
 			return t, true
 		}
 	}

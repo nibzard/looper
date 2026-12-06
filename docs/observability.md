@@ -217,8 +217,10 @@ output omits these fields everywhere, including nested tasks and `--full`.
 
 One retry is controller-owned: a timed provider quota window (the
 subscription five-hour limit, or the observed `Request rejected (429)`
-rejection with a reset time) pauses the affected provider instead of ending
-the run. The controller journals a `quota` event with the provider's reset
+rejection that names a usage limit) pauses the affected provider instead of
+ending the run. A 429 rejection without a usage limit, such as
+`[1302] Rate limit reached for requests`, is a request-rate limit: the
+in-run transient backoff retries it, and it records no pause. The controller journals a `quota` event with the provider's reset
 text and a `retry_at` deadline, holds the affected work with
 `code=quota_window`, and requeues it automatically when the window reopens.
 The failure summary the same window journals is itself a quota diagnostic
@@ -230,6 +232,16 @@ operator's rate-limit policy
 when the provider reports no reset); past the budget the work stays blocked
 for an operator. Untimed quota text, invalid credentials, and unsupported
 configuration keep their run-ending classes.
+
+A reset stamp without a zone is on the provider's clock, which can differ
+from the controller's zone (the observed provider prints UTC+8). When the
+message carries the provider's request identifier, whose first 14 digits
+are the provider's clock, the pause waits the delay between that clock and
+the stamp. Without one, the local reading stands, bounded by the window the
+message names: a reading beyond the window, or already past, waits the
+full window. A `looper requeue` of the last task a pause holds ends the
+pause at the next loop boundary and journals a `quota-resume` event with
+`operator_requeue: true`.
 
 A reported reset clock that is already past by a small margin is provider
 clock skew or delivery delay, not a window that closes tomorrow: inside a

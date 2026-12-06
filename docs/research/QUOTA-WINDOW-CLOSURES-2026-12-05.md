@@ -9,6 +9,8 @@ note is UTC unless it names a zone.
 - Run: `/home/user/deep-sprinter`, two workers, profile `claude-alt` (the
   z.ai coding plan, model glm-5.4).
 - This note records evidence for a decision. It changes no code.
+- Update, 2026-12-06: items A, B, and C are implemented on the branch
+  `quota-window-fixes`. See "Implementation status" at the end.
 
 ## Summary
 
@@ -316,7 +318,8 @@ five-hour quota.
 
 ## Candidate changes
 
-No item is implemented. Each item needs a decision from the owner.
+Items A, B, and C are implemented (see "Implementation status"). Items D and
+E are not.
 
 ### A. Read the delay on the clock of the provider
 
@@ -403,14 +406,15 @@ which already matches `rate.?limit` (`agent.go:394`).
 - A plain `transient` class can move the failure to the next session. Claude
   Code already retried for 3 to 10 minutes before it exited (see "At the
   three failures"). If Looper dispatches again at once, the new session can
-  meet `[1302]` while the burst continues. It also pays again to read the
-  context. An option: after a rate-limit failure, wait a short fixed time
-  (for example 2 to 5 minutes) before the next dispatch on the profile.
-  This wait does not pause the profile and does not count against the
-  pause budget.
-- Planning and review sessions use the same key. Event 45246 shows a
-  planning or review session that stopped on `[1302]`. The change must also
-  state what the transient path does for those sessions.
+  meet `[1302]` while the burst continues.
+- Resolved on 2026-12-06: the transient path already waits. `Agent.Run`
+  (`agent.go:198`) retries a transient failure in the same invocation loop
+  after `LOOPER_RATE_LIMIT_DELAY`, doubled at each retry up to 10 minutes,
+  for at most `LOOPER_RATE_LIMIT_MAX` (12) invocations. The waits are 1, 2,
+  4, 8, and then 10 minutes. This wait does not pause the profile and does
+  not count against the pause budget. So no new wait is needed.
+- Planning and review sessions run through the same `Agent.Run` loop, so
+  they get the same backoff (event 45246 was one of them).
 - The case "observed rejection alone" in
   `TestClassifyTimedQuotaFailures` must change with the pattern.
 
@@ -518,3 +522,39 @@ not support the cost of option 2 now.
   lasts seven hours more than the window.
 - The notes for T125, T136, T141, T145, T146, and T148 in `NOTES.md` record
   the design of the pause.
+
+## Implementation status
+
+Updated 2026-12-06, branch `quota-window-fixes`.
+
+- **C.** `quotaFailure` (`agent.go`) matches a 429 rejection only when it
+  names a usage limit. `transientFailure` matches a bare `Request rejected
+  (429)`. `[1302]` takes the in-run backoff, and `pauseOnQuota` ignores it.
+- **A.** `quotaZoneFreeReset` (`agent.go`) resolves a reset stamp without a
+  zone. It uses the delay from the identifier clock when the guards pass:
+  the identifier clock is within 14 h 10 min of `now`, and the delay is
+  from minus 10 minutes to the window length. If no window is named, the
+  bound is 24 hours. Without an identifier, it caps the local reading at
+  the window. A reading already past beyond the tolerance waits the full
+  window. A message that names no window keeps the local reading.
+- **B.** `endQuotaPausesOnRequeue` (`quota.go`) ends a pause when a
+  `requeue` or a `requeue-fresh` releases the last task that the pause
+  holds. It journals `quota-resume` with `operator_requeue: true`. The
+  pause budget is not reset. A requeue that is too early costs one count,
+  and the default budget is 12.
+- Tests: `TestQuotaResetReadsTheProviderClock` (C1 to C4 in five zones),
+  `TestQuotaResetWithoutIdentifierStaysInsideTheWindow`,
+  `TestQuotaResetIgnoresAnImplausibleIdentifier`,
+  `TestAgentRequestRateLimitIsTransient`,
+  `TestWorkerQuotaPauseReadsTheProviderClock`,
+  `TestRequeueEndsTheQuotaPauseOfItsLastHeldTask`, and
+  `TestRequeueKeepsTheQuotaPauseWhileOtherWorkIsHeld`.
+- The test fixture `tomorrowReset` now names a weekly window. A reset a day
+  out in a five-hour window is now capped as a wrong reading.
+- Only C1 has its real identifier in the note. The tests for C2 to C4
+  build the identifier from the journal time minus 2 seconds. That gap
+  matches all 411 error records.
+- Docs: `docs/observability.md` and three rows in
+  `docs/AGENT-CONTRACT-MIGRATION.md`.
+- Still open: D (a script for the operator) and E (wait for the data from
+  D).

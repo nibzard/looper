@@ -2994,3 +2994,21 @@ Review of the note, 2026-12-05 (added to the note):
 - Order: C, then A, then B. D runs outside Looper. E waits for evidence.
 - Open hypothesis: C2 to C4 fell at 15:23 to 16:18 UTC+8. The provider may
   give usage more weight at peak hours. No source confirms it.
+
+Implementation, 2026-12-06 (branch `quota-window-fixes`):
+
+- Items A, B, and C of the note are implemented. D and E are not.
+- C: a 429 rejection is `quota` only when it names a usage limit. `[1302]`
+  is `transient`. The existing in-run backoff (`agent.go:198`) already gives
+  the short wait, and planning and review use the same loop. So no new wait
+  mechanism was added.
+- A: `quotaZoneFreeReset` reads a stamp without a zone as a delay from the
+  identifier clock, with guards. The fallback caps it at the window length
+  in the message. The 24-hour `maxQuotaPause` stays for weekly windows.
+- B: `endQuotaPausesOnRequeue` ends a pause when an operator requeues its
+  last held task. Requests apply at the boundary after `expireQuotaPauses`
+  and before any gate, so the T136 race does not apply. The budget is not
+  reset.
+- The fixture `tomorrowReset` now names a weekly window. A test that
+  needs a retry on another day must name a window longer than the gap.
+
